@@ -224,12 +224,11 @@ pub fn change_count(sig: &Signal) -> usize {
 }
 
 pub fn distinct_values(sig: &Signal) -> usize {
-    let mut set: Vec<String> = Vec::new();
+    // a linear scan here is quadratic in the change count (a busy counter can
+    // have hundreds of thousands of changes), so hash the keys instead
+    let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, v) in sig.iter_changes() {
-        let key = Val::from_ref(v).cmp_key();
-        if !set.contains(&key) {
-            set.push(key);
-        }
+        set.insert(Val::from_ref(v).cmp_key());
     }
     set.len()
 }

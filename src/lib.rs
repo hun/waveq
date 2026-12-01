@@ -27,10 +27,20 @@ pub fn main_entry() -> ExitCode {
 }
 
 pub fn run(cli: cli::Cli) -> ExitCode {
-    match cmd::dispatch(cli) {
-        Ok(doc) => ExitCode::from(doc.exit),
-        Err(err) => {
+    // a corrupt dump can make wellen panic (e.g. an out-of-bounds index in a
+    // malformed VCD); the 0/1/2 exit contract must hold even then, so turn a
+    // panic into the documented usage/IO error instead of exit 101
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cmd::dispatch(cli)));
+    match result {
+        Ok(Ok(doc)) => ExitCode::from(doc.exit),
+        Ok(Err(err)) => {
             eprintln!("waveq: {err:#}");
+            ExitCode::from(2)
+        }
+        Err(_) => {
+            eprintln!(
+                "waveq: internal error while reading the dump (corrupt or unsupported file?)"
+            );
             ExitCode::from(2)
         }
     }
