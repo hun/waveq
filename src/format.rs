@@ -271,22 +271,10 @@ pub fn render(bits: &str, radix: Radix, signed: bool) -> Result<String> {
         Radix::Hex => group_from_lsb(bits, 4, 16),
         Radix::Oct => group_from_lsb(bits, 3, 8),
         Radix::Dec => {
-            if width > 64 {
-                bail!("decimal rendering requires width <= 64 (has {width}); use --radix hex");
-            }
             if has_xz(bits) {
                 "x".to_string()
             } else {
-                let mut raw: u64 = 0;
-                for c in bits.chars() {
-                    raw = (raw << 1) | u64::from(c == '1');
-                }
-                if signed && width > 0 {
-                    let shift = 64 - width;
-                    (((raw << shift) as i64) >> shift).to_string()
-                } else {
-                    raw.to_string()
-                }
+                BigInt::from_bits(bits, signed).to_string()
             }
         }
     })
@@ -305,12 +293,303 @@ pub fn slice_bits(bits: &str, msb: u32, lsb: u32) -> Result<String> {
 }
 
 /// Unsigned integer value of a canonical MSB-first bit string (`0` for x/z).
+///
+/// Only for widths <= 64: the high bits of a wider string are discarded.
 pub fn bits_to_u64(bits: &str) -> u64 {
     let mut raw: u64 = 0;
     for c in bits.chars() {
         raw = (raw << 1) | u64::from(c == '1');
     }
     raw
+}
+
+// ---------------------------------------------------------------------------
+// exact numerics (any width)
+// ---------------------------------------------------------------------------
+
+/// An integer of unbounded width, sign-magnitude: `(negative, magnitude)`.
+///
+/// Waveform values are arbitrary-width bit-vectors and numeric comparison,
+/// deltas and `--max-delta` must stay exact at any width. A u64 (or i128)
+/// cannot hold a 256-bit bus, so the magnitude is a big-endian base-2^32
+/// vector. `Ord` orders by signed value, so `a < b` is exact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigInt {
+    negative: bool,
+    /// Big-endian base-2^32 limbs, no high zero limbs (zero is empty).
+    limbs: Vec<u32>,
+}
+
+impl BigInt {
+    pub fn zero() -> BigInt {
+        BigInt {
+            negative: false,
+            limbs: Vec::new(),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    /// Interpret canonical MSB-first `bits` as a two's-complement value when
+    /// `signed`, so an 8-bit `11111111` is -1; an unsigned value is its
+    /// magnitude. `bits` is the full canonical string; its length is the width.
+    ///
+    /// `x`/`z` characters count as `0`, matching the previous
+    /// `bits_to_u64` behaviour; callers handle unknowns before comparing.
+    pub fn from_bits(bits: &str, signed: bool) -> BigInt {
+        let chars: Vec<char> = bits.chars().collect();
+        if chars.is_empty() {
+            return BigInt::zero();
+        }
+        let neg = signed && chars[0] == '1';
+        if !neg {
+            return BigInt {
+                negative: false,
+                limbs: bits_to_limbs(
+                    &chars
+                        .iter()
+                        .map(|c| u8::from(*c == '1'))
+                        .collect::<Vec<_>>(),
+                ),
+            };
+        }
+        // two's complement magnitude is `~bits + 1`
+        let mut carry = true;
+        let mut mag: Vec<u8> = Vec::with_capacity(chars.len());
+        for c in chars.iter().rev() {
+            let bit = if *c == '1' { 0u8 } else { 1u8 };
+            let v = bit + u8::from(carry);
+            mag.push(v & 1);
+            carry = v > 1;
+        }
+        mag.reverse();
+        BigInt {
+            negative: true,
+            limbs: bits_to_limbs(&mag),
+        }
+    }
+
+    pub fn from_i128(value: i128) -> BigInt {
+        let neg = value < 0;
+        let mut mag = value.unsigned_abs();
+        let mut limbs = Vec::new();
+        while mag > 0 {
+            limbs.push((mag & 0xffff_ffff) as u32);
+            mag >>= 32;
+        }
+        limbs.reverse();
+        BigInt {
+            negative: neg,
+            limbs,
+        }
+    }
+
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.limbs.len() > 4 {
+            return None;
+        }
+        let mut mag: u128 = 0;
+        for limb in &self.limbs {
+            mag = (mag << 32) | u128::from(*limb);
+        }
+        if self.negative {
+            // i128::MIN has magnitude 2^127, one past i128::MAX
+            if mag == 1u128 << 127 {
+                return Some(i128::MIN);
+            }
+            i128::try_from(mag).ok().map(|m| -m)
+        } else {
+            i128::try_from(mag).ok()
+        }
+    }
+
+    pub fn is_negative(&self) -> bool {
+        self.negative && !self.is_zero()
+    }
+
+    /// `self - other`, exact.
+    pub fn sub(&self, other: &BigInt) -> BigInt {
+        add_mag(self, other, true)
+    }
+
+    /// `self + other`, exact.
+    pub fn add(&self, other: &BigInt) -> BigInt {
+        add_mag(self, other, false)
+    }
+
+    pub fn abs(&self) -> BigInt {
+        BigInt {
+            negative: false,
+            limbs: self.limbs.clone(),
+        }
+    }
+}
+
+impl Ord for BigInt {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a_neg, b_neg) = (self.is_negative(), other.is_negative());
+        match (a_neg, b_neg) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => mag_cmp(&other.limbs, &self.limbs),
+            (false, false) => mag_cmp(&self.limbs, &other.limbs),
+        }
+    }
+}
+
+impl PartialOrd for BigInt {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for BigInt {
+    /// Exact decimal text, at any width.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_negative() {
+            f.write_str("-")?;
+        }
+        f.write_str(&to_decimal(&self.limbs))
+    }
+}
+
+/// Decimal digits of an unsigned base-2^32 magnitude.
+fn to_decimal(limbs: &[u32]) -> String {
+    if limbs.is_empty() {
+        return "0".to_string();
+    }
+    const BASE: u64 = 1_000_000_000;
+    let mut digits: Vec<u64> = limbs.iter().map(|l| u64::from(*l)).collect();
+    let mut chunks: Vec<u64> = Vec::new();
+    while !digits.is_empty() {
+        let mut rem: u64 = 0;
+        for d in digits.iter_mut() {
+            let cur = (rem << 32) | *d;
+            *d = cur / BASE;
+            rem = cur % BASE;
+        }
+        chunks.push(rem);
+        while digits.first() == Some(&0) {
+            digits.remove(0);
+        }
+    }
+    let mut out = chunks.pop().unwrap_or(0).to_string();
+    while let Some(chunk) = chunks.pop() {
+        out.push_str(&format!("{chunk:09}"));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// bit grouping helpers
+// ---------------------------------------------------------------------------
+
+/// Group an MSB-first bit vector into big-endian base-2^32 limbs with the
+/// high zero limbs dropped.
+fn bits_to_limbs(bits: &[u8]) -> Vec<u32> {
+    let mut limbs = Vec::with_capacity(bits.len().div_ceil(32));
+    let mut idx = bits.len();
+    while idx > 0 {
+        let lo = idx.saturating_sub(32);
+        let mut limb: u32 = 0;
+        for b in &bits[lo..idx] {
+            limb = (limb << 1) | u32::from(*b);
+        }
+        limbs.push(limb);
+        idx = lo;
+    }
+    limbs.reverse();
+    trim(limbs)
+}
+
+/// Signed addition (`subtract` flips `other`'s sign) on sign-magnitude limbs.
+fn add_mag(a: &BigInt, b: &BigInt, subtract: bool) -> BigInt {
+    let b_neg = b.negative ^ subtract;
+    if a.is_zero() && !b.is_zero() {
+        return BigInt {
+            negative: b_neg,
+            limbs: b.limbs.clone(),
+        };
+    }
+    let a_neg = a.negative;
+    if a_neg == b_neg {
+        return BigInt {
+            negative: a_neg,
+            limbs: mag_add(&a.limbs, &b.limbs),
+        };
+    }
+    // opposite signs: subtract the smaller magnitude from the larger
+    let (big, small, neg) = match mag_cmp(&a.limbs, &b.limbs) {
+        std::cmp::Ordering::Less => (&b.limbs, &a.limbs, b_neg),
+        _ => (&a.limbs, &b.limbs, a_neg),
+    };
+    let limbs = mag_sub(big, small);
+    BigInt {
+        negative: !limbs.is_empty() && neg,
+        limbs: trim(limbs),
+    }
+}
+
+fn trim(mut limbs: Vec<u32>) -> Vec<u32> {
+    while limbs.first() == Some(&0) {
+        limbs.remove(0);
+    }
+    limbs
+}
+
+fn mag_cmp(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn mag_add(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len().max(b.len()) + 1);
+    let mut carry: u64 = 0;
+    for i in 0..a.len().max(b.len()) {
+        let x = a
+            .len()
+            .checked_sub(i + 1)
+            .map(|j| u64::from(a[j]))
+            .unwrap_or(0);
+        let y = b
+            .len()
+            .checked_sub(i + 1)
+            .map(|j| u64::from(b[j]))
+            .unwrap_or(0);
+        let sum = x + y + carry;
+        out.push((sum & 0xffff_ffff) as u32);
+        carry = sum >> 32;
+    }
+    if carry > 0 {
+        out.push(carry as u32);
+    }
+    out.reverse();
+    out
+}
+
+/// `a - b` for `a >= b` (both unsigned magnitudes).
+fn mag_sub(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len());
+    let mut borrow: i64 = 0;
+    for i in 0..a.len() {
+        let x = i64::from(a[a.len() - 1 - i]);
+        let y = b
+            .len()
+            .checked_sub(i + 1)
+            .map(|j| i64::from(b[j]))
+            .unwrap_or(0);
+        let mut d = x - y - borrow;
+        if d < 0 {
+            d += 1i64 << 32;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out.push(d as u32);
+    }
+    out.reverse();
+    trim(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -418,13 +697,82 @@ mod tests {
         // groups are rendered independently: "11" -> 3, "11z0" -> x
         assert_eq!(render("1111z0", Radix::Hex, false).unwrap(), "3x");
         assert_eq!(render("1x0", Radix::Dec, false).unwrap(), "x");
+        // dec is exact at any width now
         let wide = "1".repeat(65);
-        assert!(render(&wide, Radix::Dec, false).is_err());
+        assert_eq!(
+            render(&wide, Radix::Dec, false).unwrap(),
+            ((1u128 << 65) - 1).to_string()
+        );
         assert!(render(&wide, Radix::Hex, false).is_ok());
+        let two64 = format!("1{}", "0".repeat(64));
+        assert_eq!(
+            render(&two64, Radix::Dec, false).unwrap(),
+            "18446744073709551616"
+        );
+        // signed: a 128-bit all-ones is -1
+        let ones128 = "1".repeat(128);
+        assert_eq!(render(&ones128, Radix::Dec, true).unwrap(), "-1");
+        assert_eq!(
+            render(&ones128, Radix::Dec, false).unwrap(),
+            u128::MAX.to_string()
+        );
     }
 
     #[test]
-    fn slice_and_value() {
+    fn bigint_parses_any_width() {
+        assert_eq!(BigInt::from_bits("0", false).to_i128(), Some(0));
+        assert_eq!(BigInt::from_bits("11111111", false).to_i128(), Some(255));
+        assert_eq!(BigInt::from_bits("11111111", true).to_i128(), Some(-1));
+        assert_eq!(BigInt::from_bits("11111101", true).to_i128(), Some(-3));
+        // a 128-bit value above bit 63 stays exact
+        let wide = format!("{:0128b}", 1u128 << 100); // 2^100
+        assert_eq!(
+            BigInt::from_bits(&wide, false).to_i128(),
+            Some(1i128 << 100)
+        );
+        // 2^127 does not fit a positive i128, and is not truncated either
+        let top = format!("1{}", "0".repeat(127));
+        assert_eq!(BigInt::from_bits(&top, false).to_i128(), None);
+        // ... but as a signed 128-bit value it is i128::MIN
+        assert_eq!(BigInt::from_bits(&top, true).to_i128(), Some(i128::MIN));
+        // 256 bits: cannot fit i128, but ordering and deltas are exact
+        let big = format!("1{}", "0".repeat(255));
+        let small = "1";
+        let a = BigInt::from_bits(&big, false);
+        let b = BigInt::from_bits(small, false);
+        assert_eq!(a.to_i128(), None);
+        assert!(a > b);
+        let diff = a.sub(&b);
+        assert!(!diff.is_zero());
+        assert!(diff > b);
+        // 2^255 - 1 renders exactly in decimal
+        let expected = {
+            let big = String::from_utf8_lossy(&[0u8; 0]).to_string();
+            let _ = big;
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967"
+        };
+        assert_eq!(diff.to_string(), expected);
+    }
+
+    #[test]
+    fn bigint_signed_arithmetic() {
+        let a = BigInt::from_bits("00000101", false); // 5
+        let b = BigInt::from_bits("00000011", false); // 3
+        assert_eq!(a.sub(&b).to_i128(), Some(2));
+        assert_eq!(b.sub(&a).to_i128(), Some(-2));
+        assert_eq!(a.add(&b).to_i128(), Some(8));
+        let m1 = BigInt::from_bits("11111111", true); // -1
+        let one = BigInt::from_bits("00000001", false);
+        assert_eq!(m1.add(&one).to_i128(), Some(0));
+        assert_eq!(m1.sub(&one).to_i128(), Some(-2));
+        assert_eq!(one.sub(&m1).to_i128(), Some(2));
+        // no negative zero
+        assert!(!m1.add(&one).is_negative());
+        assert_eq!(BigInt::zero().to_i128(), Some(0));
+    }
+
+    #[test]
+    fn bits_to_u64_helpers() {
         assert_eq!(slice_bits("10110100", 7, 4).unwrap(), "1011");
         assert_eq!(slice_bits("10110100", 3, 0).unwrap(), "0100");
         assert_eq!(slice_bits("10110100", 2, 2).unwrap(), "1");
