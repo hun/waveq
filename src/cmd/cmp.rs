@@ -17,7 +17,7 @@ use crate::cli::ProbeAt;
 use crate::clock::ClockInfo;
 use crate::config::CheckCfg;
 use crate::expect::{ExpectCache, ExpectTable};
-use crate::format::{AlignMode, CmpMode, XMode, format_time, parse_time};
+use crate::format::{AlignMode, BigInt, CmpMode, XMode, format_time, parse_time};
 use crate::load;
 use crate::output::{Doc, Field, Table};
 use crate::resolve::{self, SigHandle};
@@ -180,50 +180,64 @@ pub fn resolve_options(app: &App, cli: &CommonCli, named: Option<&CheckCfg>) -> 
 // comparison kernel
 // ---------------------------------------------------------------------------
 
-/// A numeric difference, kept exact for integers.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A numeric difference, kept exact for integers of any width.
+#[derive(Debug, Clone, PartialEq)]
 enum DeltaVal {
-    Int(i128),
+    Int(BigInt),
     Real(f64),
 }
 
 impl DeltaVal {
-    fn abs(self) -> DeltaVal {
+    fn abs(&self) -> DeltaVal {
         match self {
             DeltaVal::Int(v) => DeltaVal::Int(v.abs()),
             DeltaVal::Real(v) => DeltaVal::Real(v.abs()),
         }
     }
 
-    fn exceeds(self, bound: i128) -> bool {
+    fn exceeds(&self, bound: i128) -> bool {
         match self {
-            DeltaVal::Int(v) => v.abs() > bound,
+            DeltaVal::Int(v) => v.abs() > BigInt::from_i128(bound),
             DeltaVal::Real(v) => v.abs() > bound as f64,
         }
     }
 
-    fn to_json(self) -> Value {
+    fn to_json(&self) -> Value {
         match self {
-            DeltaVal::Int(v) => json!(v),
+            DeltaVal::Int(v) => {
+                // serde_json numbers are i64/u64; a wider delta has no
+                // lossless JSON number, so it goes out as an exact string
+                // rather than being truncated or panicking.
+                match v.to_i128() {
+                    Some(i) if i64::try_from(i).is_ok() => json!(i),
+                    Some(i) if u64::try_from(i).is_ok() => json!(i),
+                    Some(i) => json!(i.to_string()),
+                    None => json!(v.to_string()),
+                }
+            }
             DeltaVal::Real(v) => json!(v),
         }
     }
 
-    fn to_text(self) -> String {
+    fn to_text(&self) -> String {
         match self {
             DeltaVal::Int(v) => v.to_string(),
-            DeltaVal::Real(v) => crate::sample::format_real(v),
+            DeltaVal::Real(v) => crate::sample::format_real(*v),
         }
     }
 
-    fn max(self, other: DeltaVal) -> DeltaVal {
+    fn max(&self, other: &DeltaVal) -> DeltaVal {
         let a = self.abs();
         let b = other.abs();
         match (a, b) {
             (DeltaVal::Int(x), DeltaVal::Int(y)) => DeltaVal::Int(x.max(y)),
             (DeltaVal::Real(x), DeltaVal::Real(y)) => DeltaVal::Real(x.max(y)),
-            (DeltaVal::Int(x), DeltaVal::Real(y)) => DeltaVal::Real((x as f64).max(y)),
-            (DeltaVal::Real(x), DeltaVal::Int(y)) => DeltaVal::Real(x.max(y as f64)),
+            (DeltaVal::Int(x), DeltaVal::Real(y)) => {
+                DeltaVal::Real(x.to_i128().map(|i| i as f64).unwrap_or(f64::MAX).max(y))
+            }
+            (DeltaVal::Real(x), DeltaVal::Int(y)) => {
+                DeltaVal::Real(x.max(y.to_i128().map(|i| i as f64).unwrap_or(f64::MAX)))
+            }
         }
     }
 }
@@ -285,42 +299,33 @@ struct Scan {
 
 impl Scan {
     fn account(&mut self, verdict: &Verdict) {
-        if let Some(delta) = verdict.delta {
+        if let Some(delta) = &verdict.delta {
             self.delta_units += 1;
-            self.max_abs_delta = Some(match self.max_abs_delta {
+            self.max_abs_delta = Some(match self.max_abs_delta.take() {
                 Some(prev) => prev.max(delta),
-                None => delta.abs(),
+                None => delta.clone().abs(),
             });
         }
         self.max_bits_differ = self.max_bits_differ.max(verdict.diff_bits);
     }
 }
 
-fn bits_to_i128(bits: &str, signed: bool, width: u32) -> i128 {
-    let raw = crate::format::bits_to_u64(bits);
-    if signed && width > 0 && width < 64 {
-        let shift = 64 - width;
-        i128::from(((raw << shift) as i64) >> shift)
-    } else if signed && width >= 64 {
-        i128::from(raw as i64)
-    } else {
-        i128::from(raw)
-    }
+/// One side's integer interpretation: exact at any width.
+fn side_int(bits: &str, signed: bool) -> BigInt {
+    BigInt::from_bits(bits, signed)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn numeric_eq(
     a: &Val,
     a_signed: bool,
-    a_width: u32,
+    _a_width: u32,
     b: &Val,
     b_signed: bool,
-    b_width: u32,
+    _b_width: u32,
 ) -> bool {
     match (a, b) {
-        (Val::Bits(ab), Val::Bits(bb)) => {
-            bits_to_i128(ab, a_signed, a_width) == bits_to_i128(bb, b_signed, b_width)
-        }
+        (Val::Bits(ab), Val::Bits(bb)) => side_int(ab, a_signed) == side_int(bb, b_signed),
         (Val::Real(x), Val::Real(y)) => x == y,
         (Val::Str(x), Val::Str(y)) => x == y,
         (Val::Event, Val::Event) => true,
@@ -339,9 +344,9 @@ fn numeric_detail(
         (Val::Bits(ab), Val::Bits(bb)) => {
             if ab.len() != bb.len() {
                 // width mismatch: the delta still says *how* far off the value is
-                let av = bits_to_i128(ab, a_handle.signed, a_handle.eff_width());
-                let bv = bits_to_i128(bb, b_handle.signed, b_handle.eff_width());
-                return (Some(DeltaVal::Int(bv - av)), None, 0);
+                let av = side_int(ab, a_handle.signed);
+                let bv = side_int(bb, b_handle.signed);
+                return (Some(DeltaVal::Int(bv.sub(&av))), None, 0);
             }
             let xor: String = ab
                 .chars()
@@ -350,9 +355,9 @@ fn numeric_detail(
                 .collect();
             let diff_bits = xor.chars().filter(|c| *c == '1').count() as u32;
             let mask = crate::format::render(&xor, crate::format::Radix::Hex, false).ok();
-            let av = bits_to_i128(ab, a_handle.signed, a_handle.eff_width());
-            let bv = bits_to_i128(bb, b_handle.signed, b_handle.eff_width());
-            (Some(DeltaVal::Int(bv - av)), mask, diff_bits)
+            let av = side_int(ab, a_handle.signed);
+            let bv = side_int(bb, b_handle.signed);
+            (Some(DeltaVal::Int(bv.sub(&av))), mask, diff_bits)
         }
         (Val::Real(x), Val::Real(y)) => (Some(DeltaVal::Real(y - x)), None, 0),
         _ => (None, None, 0),
@@ -377,9 +382,10 @@ fn classify(
     }
     let (delta, bits_differ, diff_bits) = numeric_detail(a_val, a_handle, b_val, b_handle);
     if let Some(bound) = opts.max_delta
-        && let Some(delta) = delta
+        && let Some(delta) = delta.as_ref()
     {
-        let over = delta.exceeds(bound);
+        let delta = delta.clone();
+        let over = delta.clone().exceeds(bound);
         return Verdict {
             label: if over { "delta-exceeded" } else { "ok" },
             mismatch: over,
@@ -445,19 +451,20 @@ fn resolve_bounds(
         None => None,
     };
     let logical_of_tick = |tick: u64| view.logical_of(view.clock.cycle_of(tick));
+    // A negative origin (e.g. `--cycle-offset -2040` reading a cut window)
+    // means the file's first existing logical cycle is `-origin`; an
+    // unbounded comparison starts there instead of erroring on cycle 0.
+    let first_logical = 0.max(-view.origin);
     let from = match (opts.from_cycle, from_tick) {
         (Some(a), _) => a,
         (None, Some(t)) => logical_of_tick(t),
-        (None, None) => 0,
+        (None, None) => first_logical,
     };
     let to = match (opts.to_cycle, to_tick) {
         (Some(b), _) => b,
         (None, Some(t)) => logical_of_tick(t),
         (None, None) => default_to,
     };
-    // a negative origin (e.g. `--cycle-offset -2040` reading a cut window)
-    // means the file's first existing logical cycle is `-origin`
-    let first_logical = 0.max(-view.origin);
     if from < first_logical {
         return Err(bounds_before_first_edge(view, ts));
     }
@@ -524,6 +531,56 @@ fn scan_cycles(
         }
     }
     scan
+}
+
+/// The mismatch count of [`scan_cycles`] alone, without building divergence
+/// rows or exact deltas.
+///
+/// `--auto-shift` calls this `max_shift` times per pair, and on a long dump
+/// that inner loop dominates; the shift search only needs how many units
+/// differ, never which cycle, the delta, or the x/z mask. The verdict is
+/// computed directly for the two common modes (bit-exact, `x` as a mismatch)
+/// and falls back to [`classify`] otherwise, so the count is always the one
+/// the full scan would report.
+fn count_mismatches_cycles(
+    sides: &Sides<'_>,
+    a: &SigHandle,
+    b: &BProvider,
+    gate: Option<&SigHandle>,
+    bounds: Bounds,
+    shift: u32,
+    opts: &Options,
+) -> u64 {
+    let lean = !opts.numeric() && opts.x == XMode::Mismatch;
+    let shift = i64::from(shift);
+    let mut mismatches = 0u64;
+    for c in bounds.from..=bounds.to {
+        let bc = c + shift;
+        if bc > bounds.to {
+            break;
+        }
+        if let Some(gate) = gate
+            && !sides.is_one(gate, c)
+        {
+            continue;
+        }
+        let a_cell = sides.cell(a, c);
+        let b_cell = b.cell(sides, bc);
+        let (Some(av), Some(bv)) = (a_cell.val.as_ref(), b_cell.val.as_ref()) else {
+            continue;
+        };
+        let differ = if lean {
+            // classify() with bit-exact and x-as-mismatch: an x/z on either
+            // side is a divergence, otherwise the canonical keys must match
+            av.has_xz() || bv.has_xz() || av.cmp_key() != bv.cmp_key()
+        } else {
+            classify(&a_cell, a, &b_cell, b.handle(), opts).mismatch
+        };
+        if differ {
+            mismatches += 1;
+        }
+    }
+    mismatches
 }
 
 struct Events {
@@ -1136,7 +1193,17 @@ pub fn align(app: &App, args: AlignArgs) -> Result<Doc> {
     let (best_shift, best_mismatches) = best.unwrap_or((lo, 0));
     let ambiguous = best_count > 1;
 
-    for (shift, scan) in &rows {
+    // cap the shift table like every other command; the best row is always
+    // reported via best_shift even when it falls past the cap
+    let max_rows = app.max_rows(50);
+    let mut omitted = 0usize;
+    for (i, (shift, scan)) in rows.iter().enumerate() {
+        if let Some(max) = max_rows
+            && table.rows.len() >= max
+        {
+            omitted = rows.len() - i;
+            break;
+        }
         let (first_cycle, first_time, first_transfer) = match &scan.first_div {
             Some(d) => (
                 d.b_cycle.to_string(),
@@ -1147,6 +1214,7 @@ pub fn align(app: &App, args: AlignArgs) -> Result<Doc> {
         };
         let delta_text = scan
             .max_abs_delta
+            .as_ref()
             .map(|d| d.to_text())
             .unwrap_or_else(|| "-".to_string());
         let mut text = vec![
@@ -1163,7 +1231,7 @@ pub fn align(app: &App, args: AlignArgs) -> Result<Doc> {
             "mismatches": scan.mismatches,
             "x_involved": scan.x_involved,
             "skipped": scan.skipped,
-            "max_abs_delta": scan.max_abs_delta.map(|d| d.to_json()),
+            "max_abs_delta": scan.max_abs_delta.as_ref().map(|d| d.to_json()),
             "max_bits_differ": scan.max_bits_differ,
             "first_divergent_cycle": scan.first_div.as_ref().map(|d| d.b_cycle),
             "first_divergent_a_cycle": scan.first_div.as_ref().map(|d| d.a_cycle),
@@ -1232,13 +1300,23 @@ pub fn align(app: &App, args: AlignArgs) -> Result<Doc> {
             .trailer_field(Field::u("skipped", scan.skipped))
             .trailer_field(Field::u("x_involved", scan.x_involved))
             .trailer_field(Field::s("divergence_rule", delta_or_bound(&opts)));
-        if let Some(delta) = scan.max_abs_delta {
+        if let Some(delta) = scan.max_abs_delta.as_ref() {
             doc = doc.trailer_field(Field::text_value(
                 "max_abs_delta",
                 delta.to_text(),
                 delta.to_json(),
             ));
         }
+    }
+    if omitted > 0 {
+        app.note(&format!(
+            "align: showing the first {} of {} shifts (use --max-rows 0 for all)",
+            max_rows.unwrap_or(rows.len()),
+            rows.len()
+        ));
+        doc = doc
+            .trailer_field(Field::b("truncated", true))
+            .trailer_field(Field::u("omitted", omitted as u64));
     }
     Ok(doc)
 }
@@ -1685,27 +1763,34 @@ pub fn compare(app: &App, args: CompareArgs) -> Result<Doc> {
             let mut best: Option<(u32, u64)> = None;
             let mut count = 0usize;
             for s in 0..=opts.max_shift {
-                let scan = run_scan(
-                    &sides,
-                    a,
-                    b,
-                    gate.as_ref(),
-                    streams.as_ref(),
-                    bounds,
-                    s,
-                    &opts,
-                    false,
-                );
+                // the search only needs the mismatch count; the chosen shift
+                // is re-scanned in full below
+                let m = if opts.align == AlignMode::Cycles {
+                    count_mismatches_cycles(&sides, a, b, gate.as_ref(), bounds, s, &opts)
+                } else {
+                    run_scan(
+                        &sides,
+                        a,
+                        b,
+                        gate.as_ref(),
+                        streams.as_ref(),
+                        bounds,
+                        s,
+                        &opts,
+                        false,
+                    )
+                    .mismatches
+                };
                 match &best {
                     None => {
-                        best = Some((s, scan.mismatches));
+                        best = Some((s, m));
                         count = 1;
                     }
-                    Some((_, m)) if scan.mismatches < *m => {
-                        best = Some((s, scan.mismatches));
+                    Some((_, bm)) if m < *bm => {
+                        best = Some((s, m));
                         count = 1;
                     }
-                    Some((_, m)) if scan.mismatches == *m => count += 1,
+                    Some((_, bm)) if m == *bm => count += 1,
                     _ => {}
                 }
             }
@@ -1853,6 +1938,7 @@ pub fn compare(app: &App, args: CompareArgs) -> Result<Doc> {
                 row.div
                     .verdict
                     .delta
+                    .as_ref()
                     .map(|d| d.to_text())
                     .unwrap_or_else(|| "-".to_string()),
             );
@@ -1914,6 +2000,7 @@ pub fn compare(app: &App, args: CompareArgs) -> Result<Doc> {
                 row.div
                     .verdict
                     .delta
+                    .as_ref()
                     .map(|d| d.to_json())
                     .unwrap_or(Value::Null),
             );
@@ -1997,6 +2084,7 @@ pub fn compare(app: &App, args: CompareArgs) -> Result<Doc> {
         let delta_text = r
             .scan
             .max_abs_delta
+            .as_ref()
             .map(|d| d.to_text())
             .unwrap_or_else(|| "-".to_string());
         let mut text = vec![
@@ -2036,7 +2124,7 @@ pub fn compare(app: &App, args: CompareArgs) -> Result<Doc> {
             "mismatches": r.scan.mismatches,
             "x_involved": r.scan.x_involved,
             "skipped": r.scan.skipped,
-            "max_abs_delta": r.scan.max_abs_delta.map(|d| d.to_json()),
+            "max_abs_delta": r.scan.max_abs_delta.as_ref().map(|d| d.to_json()),
             "max_bits_differ": r.scan.max_bits_differ,
             "delta_units": r.scan.delta_units,
             "first_divergent_cycle": r.scan.first_div.as_ref().map(|d| d.b_cycle),
@@ -2255,7 +2343,7 @@ mod tests {
             &Val::Bits("00000110".into()),
             &b,
         );
-        assert_eq!(delta, Some(DeltaVal::Int(2)));
+        assert_eq!(delta, Some(DeltaVal::Int(BigInt::from_i128(2))));
         assert_eq!(mask.as_deref(), Some("02"));
         assert_eq!(bits, 1);
 
@@ -2267,13 +2355,13 @@ mod tests {
             &Val::Bits("00000001".into()),
             &b,
         );
-        assert_eq!(delta, Some(DeltaVal::Int(2)));
+        assert_eq!(delta, Some(DeltaVal::Int(BigInt::from_i128(2))));
     }
 
     #[test]
     fn delta_bounds() {
-        assert!(DeltaVal::Int(3).exceeds(2));
-        assert!(!DeltaVal::Int(-2).exceeds(2));
+        assert!(DeltaVal::Int(BigInt::from_i128(3)).exceeds(2));
+        assert!(!DeltaVal::Int(BigInt::from_i128(-2)).exceeds(2));
         assert!(DeltaVal::Real(-2.5).exceeds(2));
     }
 
