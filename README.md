@@ -156,8 +156,9 @@ body in ~0.01 s instead of 0.05 s.
 
 ## Fixtures
 
-`tests/fixtures/data/` holds committed VCD/FST/GHW dumps plus a hand-written
-x/z VCD; regenerate the tool-generated ones with `tests/fixtures/gen.sh`.
+`tests/fixtures/data/` holds committed VCD/FST/GHW dumps plus hand-written
+x/z, two-scope and 128-bit (`wide.vcd`) VCDs; regenerate the tool-generated
+ones with `tests/fixtures/gen.sh`.
 
 ## Layout
 

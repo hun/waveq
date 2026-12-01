@@ -43,8 +43,10 @@ vectors are merged by wellen into derived signals.
   largest unit that divides exactly (`135ns`, not `135000ps`).
 * **Values**: `--radix` (default `auto` = `bin` for 1-bit, `hex` otherwise).
   Every JSON value record carries the canonical `bits` string as well as the
-  rendered `value`, so no information is lost to radix choice. `dec` requires
-  width ≤ 64 and renders `x` for any `x`/`z` bit.
+  rendered `value`, so no information is lost to radix choice. `dec` renders
+  at any width (exact, unsigned or two's complement) and renders `x` for any
+  `x`/`z` bit. Numeric comparison and deltas are exact at any width too; a
+  delta that does not fit a JSON integer is emitted as a string.
 * **Signedness**: VCD/FST carry none, so `reg signed [7:0]` is *unsigned*
   unless you say otherwise. Precedence: `--signed-sig`/`--unsigned-sig` >
   bare `--signed`/`--unsigned` > config `[types]` > dumped type info
@@ -696,6 +698,8 @@ WDB, WLF (Vivado/ModelSim native) and FSDB (Verdi) are closed formats and are
 * Cycle-indexed numbers are only meaningful together with the clock they came
   from; `align`/`compare`/`table` echo `clock`/`edge` in their header.
 * `--max-rows 0` means unlimited; the default caps are `signals`/`scopes` 500,
-  `changes`/`table` 50, `compare` 20, `align` 50.
+  `changes`/`table` 50, `align` 50, `compare` 20. A capped table reports
+  `truncated`/`omitted`, and `align` still prints the `best_shift` even when
+  that row falls past the cap.
 * `--quiet` silences notes (`using config`, truncation, clock fallback), never
   errors. Errors always go to stderr and exit with code 2.

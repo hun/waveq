@@ -2472,3 +2472,251 @@ fn cycle_offset_shifts_numbering_like_an_anchor() {
     out.expect_code(1);
     assert_eq!(out.json()["a_cycle_origin"], 20);
 }
+
+// ---------------------------------------------------------------------------
+// wide (multi-word) numeric comparison and rendering
+// ---------------------------------------------------------------------------
+
+const WIDE: &str = "tests/fixtures/data/wide.vcd";
+
+#[test]
+fn wide_values_compare_exactly() {
+    // wide.vcd: 128-bit a = 2^64, b = 0 from cycle 2 on (hand-written fixture)
+    let out = run(&[
+        "-f",
+        WIDE,
+        "--no-config",
+        "value",
+        "--cycle",
+        "2",
+        "--signal",
+        "wide_tb.a",
+        "--format",
+        "json",
+    ]);
+    out.expect_code(0);
+    assert_eq!(
+        out.json()["rows"][0]["width"],
+        128,
+        "fixture is a 128-bit signal"
+    );
+
+    // numeric cmp must not drop the bits above 63
+    let out = run(&[
+        "-f",
+        WIDE,
+        "--no-config",
+        "compare",
+        "--map",
+        "wide_tb.a=wide_tb.b",
+        "--shift",
+        "0",
+        "--cmp",
+        "numeric",
+        "--from-cycle",
+        "2",
+        "--to-cycle",
+        "2",
+        "--format",
+        "json",
+    ]);
+    out.expect_code(1);
+    let doc = out.json();
+    assert_eq!(doc["mismatches"], 1, "a = 2^64 and b = 0 differ: {doc}");
+    assert_eq!(
+        doc["pairs"][0]["max_abs_delta"], "18446744073709551616",
+        "the exact delta, as a string when it does not fit a JSON number"
+    );
+
+    // --max-delta uses the same exact arithmetic
+    let out = run(&[
+        "-f",
+        WIDE,
+        "--no-config",
+        "compare",
+        "--map",
+        "wide_tb.a=wide_tb.b",
+        "--shift",
+        "0",
+        "--max-delta",
+        "0",
+        "--from-cycle",
+        "2",
+        "--to-cycle",
+        "2",
+        "--format",
+        "json",
+    ]);
+    out.expect_code(1);
+    assert_eq!(table_rows(&out.json())[0]["cmp"], "delta-exceeded");
+
+    // bit-exact cmp still flags it as well
+    let out = run(&[
+        "-f",
+        WIDE,
+        "--no-config",
+        "compare",
+        "--map",
+        "wide_tb.a=wide_tb.b",
+        "--shift",
+        "0",
+        "--from-cycle",
+        "2",
+        "--to-cycle",
+        "2",
+        "--format",
+        "json",
+    ]);
+    out.expect_code(1);
+    assert_eq!(table_rows(&out.json())[0]["cmp"], "mismatch");
+}
+
+#[test]
+fn corrupt_dump_exits_2_not_101() {
+    // wellen can panic on a malformed body; the documented exit-code contract
+    // must hold (2 = usage/IO/parse error), never a Rust panic's 101
+    let path = std::env::temp_dir().join(format!("waveq_corrupt_{}.vcd", std::process::id()));
+    std::fs::write(
+        &path,
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 8 ! v [7:0] $end\n\
+         $var wire 1 \" clk $end\n$enddefinitions $end\n#0\n0\"\nb0 !\n#5\n1\"\n#15\n0\"\nb1 !\n#25\n1\"\n",
+    )
+    .unwrap();
+    let out = run(&[
+        "-f",
+        path.to_str().unwrap(),
+        "--no-config",
+        "info",
+        "--full",
+        "--format",
+        "json",
+    ]);
+    assert_ne!(
+        out.code, 101,
+        "a corrupt dump must not abort with a panic: {}",
+        out.stderr
+    );
+    assert!(
+        out.code == 0 || out.code == 2,
+        "code {}: {}",
+        out.code,
+        out.stderr
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn align_honours_max_rows() {
+    // bounded to the useful shift range: shift 3 is the real latency, and a
+    // shift >= the window length compares nothing and would win vacuously
+    let out = vcd(&[
+        "align",
+        "--a",
+        "tb_top.ref_y",
+        "--b",
+        "tb_top.q3",
+        "--shifts",
+        "0..=8",
+        "--from-cycle",
+        "0",
+        "--to-cycle",
+        "19",
+        "--max-rows",
+        "5",
+        "--format",
+        "json",
+    ]);
+    out.expect_code(1);
+    let doc = out.json();
+    assert_eq!(table_rows(&doc).len(), 5, "shift table is capped");
+    assert_eq!(doc["truncated"], true);
+    assert_eq!(doc["omitted"], 4);
+    assert_eq!(doc["best_shift"], 3, "the best shift is still reported");
+    assert_eq!(doc["best_mismatches"], 1);
+}
+
+#[test]
+fn signal_change_cycles_follow_the_anchor() {
+    // ov first asserts at local cycle 3, so --anchor tb_top.ov makes it cycle 0
+    let out = vcd(&[
+        "--anchor",
+        "tb_top.ov",
+        "signal",
+        "tb_top.q3",
+        "--format",
+        "json",
+    ]);
+    out.expect_code(0);
+    assert_eq!(out.json()["last_change"]["cycle"], 42);
+    // and without the anchor it is the local cycle
+    let out = vcd(&["signal", "tb_top.q3", "--format", "json"]);
+    assert_eq!(out.json()["last_change"]["cycle"], 45);
+}
+
+#[test]
+fn cut_window_reads_back_without_explicit_bounds() {
+    let path = std::env::temp_dir().join(format!("waveq_recipe_{}.vcd", std::process::id()));
+    let out = vcd(&[
+        "cut",
+        "--cycles",
+        "10..13",
+        "--signal",
+        "tb_top.ref_y,tb_top.q3",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    out.expect_code(0);
+    assert!(out.stdout.contains("read_with"), "{}", out.stdout);
+
+    // the printed recipe, with no --from-cycle/--to-cycle, must work
+    let p = path.to_str().unwrap();
+    let base = [
+        "-f",
+        p,
+        "--no-config",
+        "--clock",
+        "tb_top.clk",
+        "--cycle-offset",
+        "-10",
+    ];
+    let out = run(&[
+        &base[..],
+        &[
+            "compare",
+            "--map",
+            "tb_top.ref_y=tb_top.q3:3",
+            "--format",
+            "json",
+        ],
+    ]
+    .concat());
+    out.expect_code(1);
+    assert_eq!(out.json()["from_cycle"], 10);
+    assert_eq!(out.json()["to_cycle"], 13);
+
+    let out = run(&[
+        &base[..],
+        &["table", "--signal", "tb_top.ref_y", "--format", "json"],
+    ]
+    .concat());
+    out.expect_code(0);
+    assert_eq!(table_rows(&out.json())[0]["cycle"], 10);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn two_side_flags_are_rejected_everywhere_they_mean_nothing() {
+    for cmd in [
+        vec!["info"],
+        vec!["scopes"],
+        vec!["signals", "--count"],
+        vec!["signal", "tb_top.q3"],
+        vec!["clock"],
+        vec!["config"],
+    ] {
+        let mut args = vec!["-f", VCD, "--no-config", "--b-file", VCD];
+        args.extend(cmd.iter().copied());
+        let out = run(&args);
+        out.expect_code(2).expect_stderr("need two sides");
+    }
+}

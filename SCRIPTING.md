@@ -112,6 +112,11 @@ An untrusted script gets the safe standard library minus the file system:
 (`load`/`loadstring` remain: they only compile strings). `string`, `math`,
 `table`, `utf8`, `coroutine`, `select`, `pcall` and `print` are available.
 
+The one deliberate hole is **`wave.read_json(path)`**: it reads any JSON file
+the process can read, which is how a script joins a golden model's output. Treat
+a script from an untrusted source with the same care as a shell script — it can
+read files, though not write them, list directories or open sockets.
+
 `print` is routed so that structured output stays parseable: with
 `--format text` it writes to stdout (interleaved with the document header),
 with `--format json`/`jsonl` it writes to stderr. Use `wave.note(msg)` for
@@ -248,8 +253,7 @@ or the text.
 | `side must be "a" or "b", got "c"` | typo in the side argument |
 | `wave.cycles: no clock (--clock none)` | a cycle-indexed call with `--clock none` |
 | `invalid radix "x": use auto\|bin\|hex\|oct\|dec` | `:value(c, radix)` typo |
-| `tb_top.ref_y: 18446744073709551615 does not fit a Lua integer; use :value() or :bits()` | unsigned 64-bit values above `2^63-1` |
-| `decimal rendering requires width <= 64 (has 65); use --radix hex` | `:int` on a wider signal |
+| `tb_top.ref_y: 18446744073709551616 does not fit a Lua integer; use :value() or :bits()` | a value outside the 64-bit `i64` range (width > 64, or unsigned above `2^63-1`) |
 | `no signal "tb.q3". did you mean: …` | unknown name (the CLI's suggestion list) |
 
 ## 5. Semantics you must get right
