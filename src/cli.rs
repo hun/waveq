@@ -45,7 +45,7 @@ pub struct Global {
     #[arg(long, global = true, value_name = "PATH")]
     pub expect_file: Option<PathBuf>,
 
-    /// Clock signal for side A (`none` = tick/time only)
+    /// Clock signal for side B (the `--b-file` dump, or a second clock in `-f`)
     #[arg(long, global = true, value_name = "NAME|none")]
     pub b_clock: Option<String>,
 
@@ -54,7 +54,8 @@ pub struct Global {
     pub b_cycle_offset: Option<i64>,
 
     /// Skip the first N cycles of side A (e.g. reading a `cut` window with the
-    /// source's cycle numbers: `--cycle-offset 2040`)
+    /// source's cycle numbers: `--cycle-offset -<from_cycle>`, so a window cut
+    /// from cycle 2040 is read with `--cycle-offset -2040`)
     #[arg(long, global = true, value_name = "N", allow_hyphen_values = true)]
     pub cycle_offset: Option<i64>,
 

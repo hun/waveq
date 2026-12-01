@@ -57,6 +57,7 @@ pub fn optional_clock(app: &App, wf: &mut wellen::simple::Waveform) -> Option<Cl
 }
 
 pub fn info(app: &App, full: bool, with_clock: bool) -> Result<Doc> {
+    super::guard_single_dump(app)?;
     let path = app.require_file()?;
     let opts = load::load_options();
     let mut doc = Doc::new();
@@ -135,6 +136,7 @@ pub fn info(app: &App, full: bool, with_clock: bool) -> Result<Doc> {
 }
 
 pub fn scopes(app: &App, matches: &[String], depth: Option<usize>) -> Result<Doc> {
+    super::guard_single_dump(app)?;
     let path = app.require_file()?;
     let hd = load::header(path, &load::load_options())?;
     let h = &hd.hierarchy;
@@ -241,6 +243,7 @@ pub fn signals(
     count_only: bool,
     tree: bool,
 ) -> Result<Doc> {
+    super::guard_single_dump(app)?;
     let path = app.require_file()?;
     let hd = load::header(path, &load::load_options())?;
     let h = &hd.hierarchy;
@@ -315,6 +318,7 @@ pub fn signals(
 }
 
 pub fn signal(app: &App, name: &str, bits: Option<&str>) -> Result<Doc> {
+    super::guard_single_dump(app)?;
     let path = app.require_file()?;
     let spec = match bits {
         Some(range) => {
@@ -347,6 +351,14 @@ pub fn signal(app: &App, name: &str, bits: Option<&str>) -> Result<Doc> {
     let last_tick = sample::last_change_tick(&wf, sig);
 
     let clock_info = optional_clock(app, &mut wf);
+    // cycle numbers follow --anchor/--cycle-offset like every other command
+    let origin = match &clock_info {
+        Some(info) => super::resolve_anchor(app, &mut wf, info)?,
+        None => {
+            super::guard_single_dump(app)?;
+            0
+        }
+    };
     let h = wf.hierarchy();
     let ts = ts_of(h);
 
@@ -383,7 +395,10 @@ pub fn signal(app: &App, name: &str, bits: Option<&str>) -> Result<Doc> {
             None => Field::text_value(key, "-", Value::Null),
             Some(tick) => {
                 let cell = handle.cell_at_tick(&wf, tick);
-                let cycle = clock_info.as_ref().map(|c| c.cycle_of(tick)).unwrap_or(-1);
+                let cycle = clock_info
+                    .as_ref()
+                    .map(|c| c.cycle_of(tick) - origin)
+                    .unwrap_or(-1);
                 let text = format!(
                     "{} (tick {}, cycle {}, {})",
                     format_time(tick, ts),
@@ -407,6 +422,7 @@ pub fn signal(app: &App, name: &str, bits: Option<&str>) -> Result<Doc> {
 }
 
 pub fn clock(app: &App, list_only: bool) -> Result<Doc> {
+    super::guard_single_dump(app)?;
     let path = app.require_file()?;
     let mut wf = load::full(path, &load::load_options())?;
     let info = match clock::resolve_clock(&mut wf, app.clock_spec.as_deref(), app.edge, app.quiet)?
@@ -681,6 +697,7 @@ fn signals_tree(
 }
 
 pub fn config(app: &App) -> Result<Doc> {
+    super::guard_single_dump(app)?;
     let mut effective = Table::named(
         "effective",
         vec![

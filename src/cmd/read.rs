@@ -507,13 +507,16 @@ pub fn table(
     match clock_info {
         Some(info) => {
             let last_logical = info.last_cycle() - origin;
+            // a negative origin (reading a `cut` window with --cycle-offset)
+            // has no cycle 0; an unbounded table starts at the first cycle
+            let first_logical = 0.max(-origin);
             let (mut a, mut b) = match (&cycles, at_cycle) {
                 (Some(range), _) => parse_cycle_range(range, "--cycles")?,
                 (None, Some(c)) => {
                     let k = context.unwrap_or(0).max(0);
                     (c - k, c + k)
                 }
-                (None, None) => (0, last_logical),
+                (None, None) => (first_logical, last_logical),
             };
             if let Some(f) = from_cycle {
                 a = a.max(f);
@@ -534,6 +537,13 @@ pub fn table(
             }
             if b < a {
                 bail!("empty cycle range {a}..{b}");
+            }
+            if b > last_logical {
+                // `table` clamps a range that runs past the dump (unlike
+                // `cut`); say so rather than silently returning fewer rows
+                app.note(&format!(
+                    "table: cycle range ends past the last cycle; clamped to {last_logical}"
+                ));
             }
             b = b.min(last_logical);
             let mut columns = vec!["cycle".to_string(), "time".to_string(), "tick".to_string()];
